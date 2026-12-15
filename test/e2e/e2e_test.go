@@ -599,33 +599,81 @@ func TestClusterResourceOverrideAdmissionWithCPURequestToRequestPercent(t *testi
 	helper.MustMatchMemoryAndCPU(t, resourceWant, &podGot.Spec)
 }
 
-func TestResourceOverrideAdmissionOverridesPod(t *testing.T) {
-	client := helper.NewClient(t, options.config)
+// standardCROConfig is the CRO config used by the ResourceOverride admission tests
+// unless a test passes its own.
+var standardCROConfig = operatorv1.PodResourceOverrideSpec{
+	LimitCPUToMemoryPercent:     200,
+	CPURequestToLimitPercent:    25,
+	MemoryRequestToLimitPercent: 50,
+}
+
+// setupCRO checks admission registration v1 support, applies a CRO config and waits for
+// the webhook to become available.
+//
+// croConfig is optional and accepts at most one config. With no config, standardCROConfig
+// (200/25/50) is used. With one, that config is used instead, e.g.
+// setupCRO(t, client, operatorv1.PodResourceOverrideSpec{...}). Passing more than one
+// fails the test.
+//
+// Removal of the CRO is registered with t.Cleanup, so it runs after the calling test's
+// deferred calls and after all of its subtests.
+func setupCRO(t *testing.T, client *helper.Client, croConfig ...operatorv1.PodResourceOverrideSpec) {
+	t.Helper()
+
+	config := standardCROConfig
+	switch len(croConfig) {
+	case 0:
+	case 1:
+		config = croConfig[0]
+	default:
+		t.Fatalf("setupCRO accepts at most one CRO config, got %d", len(croConfig))
+	}
 
 	f := &helper.PreCondition{Client: client.Kubernetes}
 	f.MustHaveAdmissionRegistrationV1(t)
 
-	croConfig := operatorv1.PodResourceOverrideSpec{
-		LimitCPUToMemoryPercent:     200,
-		CPURequestToLimitPercent:    25,
-		MemoryRequestToLimitPercent: 50,
-	}
 	override := operatorv1.PodResourceOverride{
-		Spec: croConfig,
+		Spec: config,
 	}
 
-	t.Logf("setting CRO webhook configuration - %s", croConfig.String())
+	t.Logf("setting CRO webhook configuration - %s", config.String())
 	current, changed := helper.EnsureAdmissionWebhook(t, client.Operator, "cluster", override, nil)
-	defer helper.RemoveAdmissionWebhook(t, client.Operator, current.GetName())
+	croName := current.GetName()
+	// t.Cleanup runs LIFO: registered first so the CRO is removed last.
+	t.Cleanup(func() { helper.RemoveAdmissionWebhook(t, client.Operator, croName) })
 
 	t.Log("waiting for CRO webhook to become available")
-	current = helper.Wait(t, client.Operator, "cluster", helper.GetAvailableConditionFunc(current, changed))
+	helper.Wait(t, client.Operator, "cluster", helper.GetAvailableConditionFunc(current, changed))
 
 	f.MustHaveClusterResourceOverrideAdmissionConfiguration(t)
 	t.Log("webhook configuration has been set successfully")
+}
+
+// setupCROWithOptInNamespace does the setup shared by the ResourceOverride admission tests:
+// it runs setupCRO and creates an opted-in "roe2e" namespace.
+//
+// croConfig is passed through to setupCRO, so the same contract applies: it is optional and
+// accepts at most one config. With no config, standardCROConfig (200/25/50) is used.
+// Passing more than one fails the test.
+//
+// Cleanup is registered with t.Cleanup, which runs after the calling test's deferred calls.
+// Callers should keep using defer for their own resources so the teardown order stays:
+// test resources, then the namespace, then the CRO.
+func setupCROWithOptInNamespace(t *testing.T, client *helper.Client, croConfig ...operatorv1.PodResourceOverrideSpec) *corev1.Namespace {
+	t.Helper()
+
+	setupCRO(t, client, croConfig...)
 
 	ns, nsDisposer := helper.NewNamespace(t, client.Kubernetes, "roe2e", true)
-	defer nsDisposer.Dispose()
+	t.Cleanup(nsDisposer.Dispose)
+
+	return ns
+}
+
+func TestResourceOverrideAdmissionOverridesPod(t *testing.T) {
+	client := helper.NewClient(t, options.config)
+
+	ns := setupCROWithOptInNamespace(t, client)
 
 	roSpec := autoscalingv1.ResourceOverrideSpec{
 		PodResourceOverride: autoscalingv1.PodResourceOverrideSpec{
@@ -789,28 +837,14 @@ func TestResourceOverrideAdmissionWithLimitRange(t *testing.T) {
 
 	client := helper.NewClient(t, options.config)
 
-	f := &helper.PreCondition{Client: client.Kubernetes}
-	f.MustHaveAdmissionRegistrationV1(t)
-
 	// The ResourceOverride values take precedence, but a CRO is still required to
 	// deploy and configure the admission webhook. Keep the ratios distinct from
 	// every ResourceOverride scenario so the expected pod resources prove that
 	// the webhook selected the ResourceOverride.
-	croConfig := operatorv1.PodResourceOverrideSpec{
+	setupCRO(t, client, operatorv1.PodResourceOverrideSpec{
 		CPURequestToLimitPercent:    75,
 		MemoryRequestToLimitPercent: 90,
-	}
-	override := operatorv1.PodResourceOverride{Spec: croConfig}
-
-	t.Logf("setting CRO webhook configuration - %s", croConfig.String())
-	current, changed := helper.EnsureAdmissionWebhook(t, client.Operator, "cluster", override, nil)
-	defer helper.RemoveAdmissionWebhook(t, client.Operator, current.GetName())
-
-	t.Log("waiting for CRO webhook to become available")
-	current = helper.Wait(t, client.Operator, "cluster", helper.GetAvailableConditionFunc(current, changed))
-
-	f.MustHaveClusterResourceOverrideAdmissionConfiguration(t)
-	t.Log("webhook configuration has been set successfully")
+	})
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -835,30 +869,7 @@ func TestResourceOverrideAdmissionWithLimitRange(t *testing.T) {
 func TestResourceOverrideAdmissionWithPodSelector(t *testing.T) {
 	client := helper.NewClient(t, options.config)
 
-	f := &helper.PreCondition{Client: client.Kubernetes}
-	f.MustHaveAdmissionRegistrationV1(t)
-
-	croConfig := operatorv1.PodResourceOverrideSpec{
-		LimitCPUToMemoryPercent:     200,
-		CPURequestToLimitPercent:    25,
-		MemoryRequestToLimitPercent: 50,
-	}
-	override := operatorv1.PodResourceOverride{
-		Spec: croConfig,
-	}
-
-	t.Logf("setting CRO webhook configuration - %s", croConfig.String())
-	current, changed := helper.EnsureAdmissionWebhook(t, client.Operator, "cluster", override, nil)
-	defer helper.RemoveAdmissionWebhook(t, client.Operator, current.GetName())
-
-	t.Log("waiting for CRO webhook to become available")
-	current = helper.Wait(t, client.Operator, "cluster", helper.GetAvailableConditionFunc(current, changed))
-
-	f.MustHaveClusterResourceOverrideAdmissionConfiguration(t)
-	t.Log("webhook configuration has been set successfully")
-
-	ns, nsDisposer := helper.NewNamespace(t, client.Kubernetes, "roe2e", true)
-	defer nsDisposer.Dispose()
+	ns := setupCROWithOptInNamespace(t, client)
 
 	roSpec := autoscalingv1.ResourceOverrideSpec{
 		PodResourceOverride: autoscalingv1.PodResourceOverrideSpec{
@@ -927,30 +938,7 @@ func TestResourceOverrideAdmissionWithPodSelector(t *testing.T) {
 func TestResourceOverrideFallbackToCRO(t *testing.T) {
 	client := helper.NewClient(t, options.config)
 
-	f := &helper.PreCondition{Client: client.Kubernetes}
-	f.MustHaveAdmissionRegistrationV1(t)
-
-	croConfig := operatorv1.PodResourceOverrideSpec{
-		LimitCPUToMemoryPercent:     200,
-		CPURequestToLimitPercent:    25,
-		MemoryRequestToLimitPercent: 50,
-	}
-	override := operatorv1.PodResourceOverride{
-		Spec: croConfig,
-	}
-
-	t.Logf("setting CRO webhook configuration - %s", croConfig.String())
-	current, changed := helper.EnsureAdmissionWebhook(t, client.Operator, "cluster", override, nil)
-	defer helper.RemoveAdmissionWebhook(t, client.Operator, current.GetName())
-
-	t.Log("waiting for CRO webhook to become available")
-	current = helper.Wait(t, client.Operator, "cluster", helper.GetAvailableConditionFunc(current, changed))
-
-	f.MustHaveClusterResourceOverrideAdmissionConfiguration(t)
-	t.Log("webhook configuration has been set successfully")
-
-	ns, nsDisposer := helper.NewNamespace(t, client.Kubernetes, "roe2e", true)
-	defer nsDisposer.Dispose()
+	ns := setupCROWithOptInNamespace(t, client)
 
 	roSpec := autoscalingv1.ResourceOverrideSpec{
 		PodResourceOverride: autoscalingv1.PodResourceOverrideSpec{
@@ -1016,30 +1004,7 @@ func TestResourceOverrideFallbackToCRO(t *testing.T) {
 func TestResourceOverrideConfigurationChange(t *testing.T) {
 	client := helper.NewClient(t, options.config)
 
-	f := &helper.PreCondition{Client: client.Kubernetes}
-	f.MustHaveAdmissionRegistrationV1(t)
-
-	croConfig := operatorv1.PodResourceOverrideSpec{
-		LimitCPUToMemoryPercent:     200,
-		CPURequestToLimitPercent:    25,
-		MemoryRequestToLimitPercent: 50,
-	}
-	override := operatorv1.PodResourceOverride{
-		Spec: croConfig,
-	}
-
-	t.Logf("setting CRO webhook configuration - %s", croConfig.String())
-	current, changed := helper.EnsureAdmissionWebhook(t, client.Operator, "cluster", override, nil)
-	defer helper.RemoveAdmissionWebhook(t, client.Operator, current.GetName())
-
-	t.Log("waiting for CRO webhook to become available")
-	current = helper.Wait(t, client.Operator, "cluster", helper.GetAvailableConditionFunc(current, changed))
-
-	f.MustHaveClusterResourceOverrideAdmissionConfiguration(t)
-	t.Log("webhook configuration has been set successfully")
-
-	ns, nsDisposer := helper.NewNamespace(t, client.Kubernetes, "roe2e", true)
-	defer nsDisposer.Dispose()
+	ns := setupCROWithOptInNamespace(t, client)
 
 	roSpec := autoscalingv1.ResourceOverrideSpec{
 		PodResourceOverride: autoscalingv1.PodResourceOverrideSpec{
@@ -1108,28 +1073,7 @@ func TestResourceOverrideConfigurationChange(t *testing.T) {
 func TestResourceOverrideAdmissionWithCPURequestToRequestPercent(t *testing.T) {
 	client := helper.NewClient(t, options.config)
 
-	f := &helper.PreCondition{Client: client.Kubernetes}
-	f.MustHaveAdmissionRegistrationV1(t)
-
-	croConfig := operatorv1.PodResourceOverrideSpec{
-		MemoryRequestToLimitPercent: 50,
-	}
-	override := operatorv1.PodResourceOverride{
-		Spec: croConfig,
-	}
-
-	t.Logf("setting CRO webhook configuration - %s", croConfig.String())
-	current, changed := helper.EnsureAdmissionWebhook(t, client.Operator, "cluster", override, nil)
-	defer helper.RemoveAdmissionWebhook(t, client.Operator, current.GetName())
-
-	t.Log("waiting for CRO webhook to become available")
-	current = helper.Wait(t, client.Operator, "cluster", helper.GetAvailableConditionFunc(current, changed))
-
-	f.MustHaveClusterResourceOverrideAdmissionConfiguration(t)
-	t.Log("webhook configuration has been set successfully")
-
-	ns, nsDisposer := helper.NewNamespace(t, client.Kubernetes, "roe2e", true)
-	defer nsDisposer.Dispose()
+	ns := setupCROWithOptInNamespace(t, client)
 
 	roSpec := autoscalingv1.ResourceOverrideSpec{
 		PodResourceOverride: autoscalingv1.PodResourceOverrideSpec{
@@ -1175,30 +1119,7 @@ func TestResourceOverrideAdmissionWithCPURequestToRequestPercent(t *testing.T) {
 func TestResourceOverrideMultipleInSameNamespace(t *testing.T) {
 	client := helper.NewClient(t, options.config)
 
-	f := &helper.PreCondition{Client: client.Kubernetes}
-	f.MustHaveAdmissionRegistrationV1(t)
-
-	croConfig := operatorv1.PodResourceOverrideSpec{
-		LimitCPUToMemoryPercent:     200,
-		CPURequestToLimitPercent:    25,
-		MemoryRequestToLimitPercent: 50,
-	}
-	override := operatorv1.PodResourceOverride{
-		Spec: croConfig,
-	}
-
-	t.Logf("setting CRO webhook configuration - %s", croConfig.String())
-	current, changed := helper.EnsureAdmissionWebhook(t, client.Operator, "cluster", override, nil)
-	defer helper.RemoveAdmissionWebhook(t, client.Operator, current.GetName())
-
-	t.Log("waiting for CRO webhook to become available")
-	current = helper.Wait(t, client.Operator, "cluster", helper.GetAvailableConditionFunc(current, changed))
-
-	f.MustHaveClusterResourceOverrideAdmissionConfiguration(t)
-	t.Log("webhook configuration has been set successfully")
-
-	ns, nsDisposer := helper.NewNamespace(t, client.Kubernetes, "roe2e", true)
-	defer nsDisposer.Dispose()
+	ns := setupCROWithOptInNamespace(t, client)
 
 	roSpecA := autoscalingv1.ResourceOverrideSpec{
 		PodResourceOverride: autoscalingv1.PodResourceOverrideSpec{
