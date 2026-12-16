@@ -1006,7 +1006,11 @@ func WaitForPodRunningOnNode(t *testing.T, client kubernetes.Interface, namespac
 	err := wait.PollUntilContextTimeout(t.Context(), WaitInterval, WaitTimeout, true, func(ctx context.Context) (bool, error) {
 		pod, err := client.CoreV1().Pods(namespace).Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
-			return false, err
+			// A pod that was just created may not be visible yet, and the API
+			// server can return transient errors. Keep polling until WaitTimeout
+			// instead of aborting on the first failed Get.
+			t.Logf("retrying: failed to get pod %s/%s: %v", namespace, name, err)
+			return false, nil
 		}
 		if pod.Status.Phase == corev1.PodRunning {
 			nodeName = pod.Spec.NodeName

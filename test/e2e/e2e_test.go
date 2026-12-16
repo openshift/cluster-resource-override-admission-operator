@@ -860,7 +860,8 @@ func TestResourceOverrideAdmissionWithLimitRange(t *testing.T) {
 
 			helper.WaitForResourceOverrideCondition(t, client.Operator, ns.GetName(), "test-ro-limitrange", helper.IsResourceOverrideValidationPassing)
 
-			_, podDisposer := helper.EventuallyMustMatchPodMutation(t, client.Kubernetes, ns.GetName(), "test", test.requirements, test.resourceWant)
+			_, _, podDisposer := helper.EventuallyMustMatchPodMutation(t, client.Kubernetes, ns.GetName(),
+				helper.ProbePodTemplate("test", test.requirements), test.resourceWant, nil)
 			defer podDisposer.Dispose()
 		})
 	}
@@ -1174,7 +1175,8 @@ func TestResourceOverrideMultipleInSameNamespace(t *testing.T) {
 		},
 	}
 
-	_, podDisposer1 := helper.EventuallyMustMatchPodMutation(t, client.Kubernetes, ns.GetName(), "test", requirements, resourceWantA)
+	_, _, podDisposer1 := helper.EventuallyMustMatchPodMutation(t, client.Kubernetes, ns.GetName(),
+		helper.ProbePodTemplate("test", requirements), resourceWantA, nil)
 	defer podDisposer1.Dispose()
 
 	t.Log("deleting test-ro-aaa and verifying test-ro-bbb ratios are applied")
@@ -1193,7 +1195,8 @@ func TestResourceOverrideMultipleInSameNamespace(t *testing.T) {
 		},
 	}
 
-	_, podDisposer2 := helper.EventuallyMustMatchPodMutation(t, client.Kubernetes, ns.GetName(), "test", requirements, resourceWantB)
+	_, _, podDisposer2 := helper.EventuallyMustMatchPodMutation(t, client.Kubernetes, ns.GetName(),
+		helper.ProbePodTemplate("test", requirements), resourceWantB, nil)
 	defer podDisposer2.Dispose()
 
 	t.Log("deleting test-ro-bbb and verifying test-ro-ccc ratios are applied")
@@ -1212,7 +1215,8 @@ func TestResourceOverrideMultipleInSameNamespace(t *testing.T) {
 		},
 	}
 
-	_, podDisposer3 := helper.EventuallyMustMatchPodMutation(t, client.Kubernetes, ns.GetName(), "test", requirements, resourceWantC)
+	_, _, podDisposer3 := helper.EventuallyMustMatchPodMutation(t, client.Kubernetes, ns.GetName(),
+		helper.ProbePodTemplate("test", requirements), resourceWantC, nil)
 	defer podDisposer3.Dispose()
 
 	t.Log("deleting test-ro-ccc and verifying fallback to CRO ratios")
@@ -1231,6 +1235,7 @@ func TestResourceOverrideMultipleInSameNamespace(t *testing.T) {
 		},
 	}
 
-	_, podDisposer4 := helper.EventuallyMustMatchPodMutation(t, client.Kubernetes, ns.GetName(), "test", requirements, resourceWantCRO)
+	_, _, podDisposer4 := helper.EventuallyMustMatchPodMutation(t, client.Kubernetes, ns.GetName(),
+		helper.ProbePodTemplate("test", requirements), resourceWantCRO, nil)
 	defer podDisposer4.Dispose()
 }

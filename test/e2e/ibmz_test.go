@@ -11,8 +11,9 @@ package e2e
 //
 // TestIBMZCPURequestToRequestPercentOverwritesLimitBasedRequest and
 // TestIBMZResourceOverrideConflictEmitsWarningEventOnLoser cover scenarios not
-// present in e2e_test.go. They verify admission mutation only (no nodeSelector) and
-// run on all architectures — the behaviour they test is architecture-agnostic.
+// present in e2e_test.go. Their assertions are architecture-independent, so unlike
+// the test above they are not skipped on amd64-only clusters. They do pin to a real
+// s390x node when the cluster has one, so IBM Z coverage is exercised where available.
 
 import (
 	"context"
@@ -46,6 +47,17 @@ func s390xContainer(name string, requirements corev1.ResourceRequirements) corev
 			RunAsNonRoot:             new(true),
 			SeccompProfile:           &corev1.SeccompProfile{Type: "RuntimeDefault"},
 		},
+	}
+}
+
+// pinToS390xIfAvailable pins the pod to a schedulable s390x node when the
+// cluster has one, so the test runs on real IBM Z hardware where available.
+// On clusters without s390x nodes it is a no-op: the admission logic under test
+// is architecture-independent and still runs.
+func pinToS390xIfAvailable(t *testing.T, client *helper.Client, spec *corev1.PodSpec) {
+	t.Helper()
+	if helper.HasNodesWithArch(t, client.Kubernetes, s390xArch) {
+		spec.NodeSelector = map[string]string{corev1.LabelArchStable: s390xArch}
 	}
 }
 
@@ -168,6 +180,7 @@ func TestIBMZCPURequestToRequestPercentOverwritesLimitBasedRequest(t *testing.T)
 			}),
 		},
 	}
+	pinToS390xIfAvailable(t, client, &spec)
 
 	resourceWant := map[string]corev1.ResourceRequirements{
 		"app": {
@@ -254,6 +267,7 @@ func TestIBMZResourceOverrideConflictEmitsWarningEventOnLoser(t *testing.T) {
 			}),
 		},
 	}
+	pinToS390xIfAvailable(t, client, &spec)
 
 	// 1. Matching pod: winnerName (50%) sorts before loserName (75%) lexicographically.
 	// Keep generating admission probes within one bounded retry until BOTH the expected
