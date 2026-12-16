@@ -1066,7 +1066,8 @@ func TestResourceOverrideConfigurationChange(t *testing.T) {
 		},
 	}
 
-	_, podDisposer2 := helper.EventuallyMustMatchPodMutation(t, client.Kubernetes, ns.GetName(), "test", requirements, resourceWantAfter)
+	_, _, podDisposer2 := helper.EventuallyMustMatchPodMutation(t, client.Kubernetes, ns.GetName(),
+		helper.ProbePodTemplate("test", requirements), resourceWantAfter, nil)
 	defer podDisposer2.Dispose()
 }
 

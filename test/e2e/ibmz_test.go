@@ -24,7 +24,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/utils/ptr"
 
 	autoscalingv1 "github.com/openshift/cluster-resource-override-admission-operator/pkg/apis/autoscaling/v1"
 	operatorv1 "github.com/openshift/cluster-resource-override-admission-operator/pkg/apis/operator/v1"
@@ -42,9 +41,9 @@ func s390xContainer(name string, requirements corev1.ResourceRequirements) corev
 		Image:     s390xTestImage,
 		Resources: requirements,
 		SecurityContext: &corev1.SecurityContext{
-			AllowPrivilegeEscalation: ptr.To(false),
+			AllowPrivilegeEscalation: new(false),
 			Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
-			RunAsNonRoot:             ptr.To(true),
+			RunAsNonRoot:             new(true),
 			SeccompProfile:           &corev1.SeccompProfile{Type: "RuntimeDefault"},
 		},
 	}
@@ -105,7 +104,8 @@ func TestIBMZCPURequestToRequestPercentNoCPULimit(t *testing.T) {
 		},
 	}
 	// Retry until the webhook config has propagated to all operand replicas.
-	podGot, podDisposer := helper.EventuallyMustMatchPodSpec(t, client.Kubernetes, ns.GetName(), spec, nil, resourceWant)
+	podGot, _, podDisposer := helper.EventuallyMustMatchPodMutation(t, client.Kubernetes, ns.GetName(),
+		helper.PodTemplate{Spec: spec}, resourceWant, nil)
 	defer podDisposer.Dispose()
 
 	// 1. No CPU limit must have been injected — cpuRequestToRequestPercent must
@@ -179,7 +179,8 @@ func TestIBMZCPURequestToRequestPercentOverwritesLimitBasedRequest(t *testing.T)
 			},
 		},
 	}
-	_, podDisposer := helper.EventuallyMustMatchPodSpec(t, client.Kubernetes, ns.GetName(), spec, nil, resourceWant)
+	_, _, podDisposer := helper.EventuallyMustMatchPodMutation(t, client.Kubernetes, ns.GetName(),
+		helper.PodTemplate{Spec: spec}, resourceWant, nil)
 	defer podDisposer.Dispose()
 }
 
@@ -264,8 +265,9 @@ func TestIBMZResourceOverrideConflictEmitsWarningEventOnLoser(t *testing.T) {
 			},
 		},
 	}
-	_, event, podDisposer := helper.EventuallyMustMatchPodSpecAndWarningEvent(
-		t, client.Kubernetes, ns.GetName(), spec, matchLabels, resourceWantWinner, "OverrideConflict", loserName,
+	_, event, podDisposer := helper.EventuallyMustMatchPodMutation(
+		t, client.Kubernetes, ns.GetName(), helper.PodTemplate{Spec: spec, Labels: matchLabels}, resourceWantWinner,
+		&helper.WarningEvent{Reason: "OverrideConflict", InvolvedObjectName: loserName},
 	)
 	defer podDisposer.Dispose()
 
@@ -283,8 +285,8 @@ func TestIBMZResourceOverrideConflictEmitsWarningEventOnLoser(t *testing.T) {
 			},
 		},
 	}
-	_, nonMatchingDisposer := helper.EventuallyMustMatchPodSpec(
-		t, client.Kubernetes, ns.GetName(), spec, nonMatchingLabels, resourceWantFallback,
+	_, _, nonMatchingDisposer := helper.EventuallyMustMatchPodMutation(
+		t, client.Kubernetes, ns.GetName(), helper.PodTemplate{Spec: spec, Labels: nonMatchingLabels}, resourceWantFallback, nil,
 	)
 	defer nonMatchingDisposer.Dispose()
 }
