@@ -81,17 +81,9 @@ func TestIBMZCPURequestToRequestPercentNoCPULimit(t *testing.T) {
 			"(mutation math covered by TestClusterResourceOverrideAdmissionWithCPURequestToRequestPercent)")
 	}
 
-	f := &helper.PreCondition{Client: client.Kubernetes}
-	f.MustHaveAdmissionRegistrationV1(t)
-
-	override := operatorv1.PodResourceOverride{
-		Spec: operatorv1.PodResourceOverrideSpec{
-			CPURequestToRequestPercent: 50,
-		},
-	}
-	current, changed := helper.EnsureAdmissionWebhook(t, client.Operator, "cluster", override, nil)
-	defer helper.RemoveAdmissionWebhook(t, client.Operator, current.GetName())
-	helper.Wait(t, client.Operator, "cluster", helper.GetAvailableConditionFunc(current, changed))
+	setupCRO(t, client, operatorv1.PodResourceOverrideSpec{
+		CPURequestToRequestPercent: 50,
+	})
 
 	ns, disposer := helper.NewNamespace(t, client.Kubernetes, "ibmz-e2e", true)
 	defer disposer.Dispose()
@@ -152,18 +144,10 @@ func TestIBMZCPURequestToRequestPercentNoCPULimit(t *testing.T) {
 func TestIBMZCPURequestToRequestPercentOverwritesLimitBasedRequest(t *testing.T) {
 	client := helper.NewClient(t, options.config)
 
-	f := &helper.PreCondition{Client: client.Kubernetes}
-	f.MustHaveAdmissionRegistrationV1(t)
-
-	override := operatorv1.PodResourceOverride{
-		Spec: operatorv1.PodResourceOverrideSpec{
-			CPURequestToLimitPercent:   25, // would set requests.cpu = 25% of the 4000m limit = 1000m
-			CPURequestToRequestPercent: 50, // overwrites with 50% of the *original* 800m request = 400m
-		},
-	}
-	current, changed := helper.EnsureAdmissionWebhook(t, client.Operator, "cluster", override, nil)
-	defer helper.RemoveAdmissionWebhook(t, client.Operator, current.GetName())
-	helper.Wait(t, client.Operator, "cluster", helper.GetAvailableConditionFunc(current, changed))
+	setupCRO(t, client, operatorv1.PodResourceOverrideSpec{
+		CPURequestToLimitPercent:   25, // would set requests.cpu = 25% of the 4000m limit = 1000m
+		CPURequestToRequestPercent: 50, // overwrites with 50% of the *original* 800m request = 400m
+	})
 
 	ns, disposer := helper.NewNamespace(t, client.Kubernetes, "ibmz-e2e", true)
 	defer disposer.Dispose()
@@ -211,19 +195,11 @@ func TestIBMZCPURequestToRequestPercentOverwritesLimitBasedRequest(t *testing.T)
 func TestIBMZResourceOverrideConflictEmitsWarningEventOnLoser(t *testing.T) {
 	client := helper.NewClient(t, options.config)
 
-	f := &helper.PreCondition{Client: client.Kubernetes}
-	f.MustHaveAdmissionRegistrationV1(t)
-
 	// Cluster-wide fallback deliberately different from either RO below (90%), to confirm
 	// non-matching pods fall back to cluster-wide CRO configuration.
-	override := operatorv1.PodResourceOverride{
-		Spec: operatorv1.PodResourceOverrideSpec{
-			CPURequestToRequestPercent: 90,
-		},
-	}
-	current, changed := helper.EnsureAdmissionWebhook(t, client.Operator, "cluster", override, nil)
-	defer helper.RemoveAdmissionWebhook(t, client.Operator, current.GetName())
-	helper.Wait(t, client.Operator, "cluster", helper.GetAvailableConditionFunc(current, changed))
+	setupCRO(t, client, operatorv1.PodResourceOverrideSpec{
+		CPURequestToRequestPercent: 90,
+	})
 
 	ns, nsDisposer := helper.NewNamespace(t, client.Kubernetes, "ibmz-e2e", true)
 	defer nsDisposer.Dispose()

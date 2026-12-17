@@ -105,6 +105,13 @@ func EnsureAdmissionWebhook(t *testing.T, client versioned.Interface, name strin
 	return
 }
 
+// RemoveAdmissionWebhook deletes the named ClusterResourceOverride.
+//
+// Its API calls must keep using a detached context. Callers that invoke it from
+// defer are unaffected either way, but setupCRO (test/e2e/e2e_test.go) and
+// tls_profile_test.go register it with t.Cleanup, which runs after t.Context()
+// is canceled. Moving these calls to t.Context() would make those two cleanups
+// fail with "context canceled" and leave the CR behind.
 func RemoveAdmissionWebhook(t *testing.T, client versioned.Interface, name string) {
 	_, err := client.OperatorV1().ClusterResourceOverrides().Get(context.TODO(), name, metav1.GetOptions{})
 	if err != nil {
