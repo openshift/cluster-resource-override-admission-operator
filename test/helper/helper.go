@@ -105,6 +105,13 @@ func EnsureAdmissionWebhook(t *testing.T, client versioned.Interface, name strin
 	return
 }
 
+// RemoveAdmissionWebhook deletes the named ClusterResourceOverride.
+//
+// Its API calls must keep using a detached context. Callers that invoke it from
+// defer are unaffected either way, but setupCRO (test/e2e/e2e_test.go) and
+// tls_profile_test.go register it with t.Cleanup, which runs after t.Context()
+// is canceled. Moving these calls to t.Context() would make those two cleanups
+// fail with "context canceled" and leave the CR behind.
 func RemoveAdmissionWebhook(t *testing.T, client versioned.Interface, name string) {
 	_, err := client.OperatorV1().ClusterResourceOverrides().Get(context.TODO(), name, metav1.GetOptions{})
 	if err != nil {
@@ -517,29 +524,73 @@ func matchesMemoryAndCPU(resourceWant map[string]corev1.ResourceRequirements, sp
 	return true
 }
 
-// EventuallyMustMatchPodMutation polls by creating throwaway pods until one's
-// resources match the expected values, then returns that pod and a disposer.
-// Use this instead of a sleep when the webhook config may not have propagated yet.
-func EventuallyMustMatchPodMutation(t *testing.T, client kubernetes.Interface, namespace, containerName string, requirements corev1.ResourceRequirements, want map[string]corev1.ResourceRequirements) (pod *corev1.Pod, disposer Disposer) {
+// PodTemplate describes the probe pod submitted by EventuallyMustMatchPodMutation.
+type PodTemplate struct {
+	// Spec is the pod spec sent to the API server.
+	Spec corev1.PodSpec
+	// Labels are set on the probe pod. Needed by tests that select pods through
+	// a ResourceOverride podSelector.
+	Labels map[string]string
+}
+
+// WarningEvent, when supplied to EventuallyMustMatchPodMutation, additionally
+// requires that a Warning event with the given reason is recorded against
+// InvolvedObjectName before a probe is accepted.
+type WarningEvent struct {
+	Reason             string
+	InvolvedObjectName string
+}
+
+// ProbePodTemplate builds the standard CROO probe pod used by tests that only
+// exercise admission mutation: a single hello-openshift container with the given
+// resources and a non-privileged security context.
+func ProbePodTemplate(containerName string, requirements corev1.ResourceRequirements) PodTemplate {
+	return PodTemplate{
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name:      containerName,
+				Image:     "openshift/hello-openshift",
+				Resources: requirements,
+				Ports:     []corev1.ContainerPort{{Name: "app", ContainerPort: 8080}},
+				SecurityContext: &corev1.SecurityContext{
+					AllowPrivilegeEscalation: new(false),
+					Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+					RunAsNonRoot:             new(true),
+					SeccompProfile:           &corev1.SeccompProfile{Type: "RuntimeDefault"},
+				},
+			}},
+		},
+	}
+}
+
+// EventuallyMustMatchPodMutation polls by creating throwaway probe pods from
+// template until one is mutated to match want, then returns that pod, the
+// matching Warning event (nil unless wantEvent was supplied) and a disposer.
+//
+// When wantEvent is non-nil, a probe is accepted only once the named Warning
+// event has also been recorded on its involved object. This keeps admission
+// probes being generated until every matching ResourceOverride is present in the
+// webhook cache and conflict resolution has actually run during admission.
+//
+// Use this instead of a sleep when the webhook config may not have propagated to
+// all operand replicas yet.
+func EventuallyMustMatchPodMutation(
+	t *testing.T,
+	client kubernetes.Interface,
+	namespace string,
+	template PodTemplate,
+	want map[string]corev1.ResourceRequirements,
+	wantEvent *WarningEvent,
+) (pod *corev1.Pod, event *corev1.Event, disposer Disposer) {
 	t.Helper()
 
 	err := wait.PollUntilContextTimeout(t.Context(), 10*time.Second, WaitTimeout, true, func(ctx context.Context) (bool, error) {
 		p, err := client.CoreV1().Pods(namespace).Create(ctx, &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{GenerateName: "croe2e-"},
-			Spec: corev1.PodSpec{
-				Containers: []corev1.Container{{
-					Name:      containerName,
-					Image:     "openshift/hello-openshift",
-					Resources: requirements,
-					Ports:     []corev1.ContainerPort{{Name: "app", ContainerPort: 8080}},
-					SecurityContext: &corev1.SecurityContext{
-						AllowPrivilegeEscalation: ptr.To(false),
-						Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
-						RunAsNonRoot:             ptr.To(true),
-						SeccompProfile:           &corev1.SeccompProfile{Type: "RuntimeDefault"},
-					},
-				}},
+			ObjectMeta: metav1.ObjectMeta{
+				GenerateName: "croe2e-",
+				Labels:       template.Labels,
 			},
+			Spec: template.Spec,
 		}, metav1.CreateOptions{})
 		if err != nil {
 			t.Logf("retrying: failed to create probe pod: %v", err)
@@ -547,18 +598,45 @@ func EventuallyMustMatchPodMutation(t *testing.T, client kubernetes.Interface, n
 		}
 
 		if matchesMemoryAndCPU(want, &p.Spec) {
-			pod = p
-			return true, nil
+			if wantEvent == nil {
+				pod = p
+				return true, nil
+			}
+
+			events, err := client.CoreV1().Events(namespace).List(ctx, metav1.ListOptions{})
+			if err != nil {
+				t.Logf("retrying: failed to list events: %v", err)
+			} else {
+				for i := range events.Items {
+					ev := &events.Items[i]
+					if ev.Type == corev1.EventTypeWarning && ev.Reason == wantEvent.Reason &&
+						ev.InvolvedObject.Name == wantEvent.InvolvedObjectName {
+						pod = p
+						event = ev
+						return true, nil
+					}
+				}
+			}
 		}
 
-		t.Logf("pod mutation not yet matching expected values, retrying")
-		if err := client.CoreV1().Pods(namespace).Delete(t.Context(), p.Name, metav1.DeleteOptions{}); err != nil {
+		t.Logf("probe pod did not yet satisfy expectations, retrying")
+		// Use the poll ctx rather than t.Context() so a stalled delete is bounded
+		// by WaitTimeout and cannot hang the test until the suite timeout.
+		if err := client.CoreV1().Pods(namespace).Delete(ctx, p.Name, metav1.DeleteOptions{}); err != nil {
 			t.Logf("warning: failed to delete probe pod %s: %v", p.Name, err)
 		}
 		return false, nil
 	})
 
-	require.NoError(t, err, "timed out waiting for pod mutation to match expected values")
+	if wantEvent != nil {
+		require.NoErrorf(t, err, "timed out waiting for pod mutation and Warning event %s on %s",
+			wantEvent.Reason, wantEvent.InvolvedObjectName)
+	} else {
+		require.NoError(t, err, "timed out waiting for pod mutation to match expected values")
+	}
+
+	// The disposer must use t.Context(): it runs from a deferred call, where the
+	// poll ctx is already canceled, and before t.Context() is canceled at cleanup.
 	disposer = func() {
 		err := client.CoreV1().Pods(namespace).Delete(t.Context(), pod.Name, metav1.DeleteOptions{})
 		require.NoError(t, err)
@@ -890,4 +968,63 @@ func WaitForClusterOperatorsHealthy(t *testing.T, config *rest.Config) {
 	if err != nil {
 		t.Logf("WARNING: timed out waiting for cluster operators to be healthy: %v", err)
 	}
+}
+
+// HasNodesWithArch returns true if the cluster has at least one schedulable node
+// labeled kubernetes.io/arch=<arch>. A node is considered schedulable when it is
+// not cordoned (Spec.Unschedulable=false) and carries no NoSchedule or NoExecute
+// taint. Used to opt in to real-hardware nodeSelector pinning only when a node
+// that can actually run the test pod is present, so the same test runs on any dev
+// cluster without hard-failing on amd64-only environments.
+func HasNodesWithArch(t *testing.T, client kubernetes.Interface, arch string) bool {
+	t.Helper()
+
+	nodes, err := client.CoreV1().Nodes().List(t.Context(), metav1.ListOptions{
+		LabelSelector: fmt.Sprintf("kubernetes.io/arch=%s", arch),
+	})
+	require.NoError(t, err)
+
+	for _, node := range nodes.Items {
+		if node.Spec.Unschedulable {
+			continue
+		}
+		blocked := false
+		for _, taint := range node.Spec.Taints {
+			if taint.Effect == corev1.TaintEffectNoSchedule ||
+				taint.Effect == corev1.TaintEffectNoExecute {
+				blocked = true
+				break
+			}
+		}
+		if !blocked {
+			return true
+		}
+	}
+	return false
+}
+
+// WaitForPodRunningOnNode polls until the named pod reaches Running phase and
+// returns the node it was scheduled to. Fails the test if the pod does not
+// reach Running within WaitTimeout.
+func WaitForPodRunningOnNode(t *testing.T, client kubernetes.Interface, namespace, name string) string {
+	t.Helper()
+
+	var nodeName string
+	err := wait.PollUntilContextTimeout(t.Context(), WaitInterval, WaitTimeout, true, func(ctx context.Context) (bool, error) {
+		pod, err := client.CoreV1().Pods(namespace).Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			// A pod that was just created may not be visible yet, and the API
+			// server can return transient errors. Keep polling until WaitTimeout
+			// instead of aborting on the first failed Get.
+			t.Logf("retrying: failed to get pod %s/%s: %v", namespace, name, err)
+			return false, nil
+		}
+		if pod.Status.Phase == corev1.PodRunning {
+			nodeName = pod.Spec.NodeName
+			return true, nil
+		}
+		return false, nil
+	})
+	require.NoErrorf(t, err, "timed out waiting for pod %s/%s to reach Running phase", namespace, name)
+	return nodeName
 }

@@ -69,7 +69,8 @@ func TestUpgradePre(t *testing.T) {
 	defer nsDisposer.Dispose()
 
 	t.Log("verifying webhook mutates pods correctly")
-	_, podDisposer := helper.EventuallyMustMatchPodMutation(t, client.Kubernetes, ns.Name, "test", upgradeTestRequirements, upgradeTestExpected)
+	_, _, podDisposer := helper.EventuallyMustMatchPodMutation(t, client.Kubernetes, ns.Name,
+		helper.ProbePodTemplate("test", upgradeTestRequirements), upgradeTestExpected, nil)
 	defer podDisposer.Dispose()
 }
 
@@ -99,6 +100,7 @@ func TestUpgradePost(t *testing.T) {
 	defer nsDisposer.Dispose()
 
 	t.Log("verifying webhook still mutates pods after upgrade")
-	_, podDisposer := helper.EventuallyMustMatchPodMutation(t, client.Kubernetes, ns.Name, "test", upgradeTestRequirements, upgradeTestExpected)
+	_, _, podDisposer := helper.EventuallyMustMatchPodMutation(t, client.Kubernetes, ns.Name,
+		helper.ProbePodTemplate("test", upgradeTestRequirements), upgradeTestExpected, nil)
 	defer podDisposer.Dispose()
 }
